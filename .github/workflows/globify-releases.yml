@@ -94,3 +94,78 @@ jobs:
               changelog = version.get('changelog') or 'No changelog provided.'
               description = shorten(changelog, 3250) + '\n\n[View release and download on Modrinth](' + url + ')'
               embed = {
+                  'title': shorten(('[TEST] ' if test else '') + project['title'] + ' — ' + version['version_number'], 256),
+                  'url': url, 'description': description, 'color': COLORS.get(kind, COLORS['release']),
+                  'fields': [
+                      {'name': 'Minecraft', 'value': shorten(', '.join(version.get('game_versions', [])) or 'Not specified', 400), 'inline': True},
+                      {'name': 'Loader', 'value': shorten(', '.join(x.title() for x in version.get('loaders', [])) or 'Not specified', 200), 'inline': True},
+                      {'name': 'Release type', 'value': shorten(kind.title(), 40), 'inline': True},
+                  ],
+                  'footer': {'text': 'Globify releases • Modrinth'},
+                  'timestamp': version['date_published'],
+              }
+              if project.get('icon_url'):
+                  embed['thumbnail'] = {'url': project['icon_url']}
+              result = {'username': 'Globify Releases', 'embeds': [embed], 'allowed_mentions': {'parse': []}}
+              if project.get('icon_url'):
+                  result['avatar_url'] = project['icon_url']
+              if role and not test:
+                  result['content'] = '<@&' + role + '>'
+                  result['allowed_mentions']['roles'] = [role]
+              return result
+
+
+          def pending(versions, seen):
+              return sorted((v for v in versions if v['id'] not in seen), key=lambda v: (v['date_published'], v['id']))
+
+
+          def save_state(project_id, seen):
+              STATE.write_text(json.dumps({'project_id': project_id, 'seen': sorted(seen)}, indent=2) + '\n', encoding='utf-8')
+              subprocess.run(['git', 'add', str(STATE)], check=True)
+              subprocess.run(['git', 'commit', '-m', 'Update announced Modrinth versions'], check=True)
+              subprocess.run(['git', 'push', 'origin', 'HEAD:' + os.environ['DEFAULT_BRANCH']], check=True)
+
+
+          def main():
+              slug = os.environ.get('MODRINTH_PROJECT', '').strip()
+              webhook = os.environ.get('DISCORD_WEBHOOK_URL', '').strip()
+              role = os.environ.get('DISCORD_ROLE_ID', '').strip()
+              if not re.fullmatch(r'[A-Za-z0-9_-]+', slug):
+                  raise ValueError('Set MODRINTH_PROJECT to the Modrinth slug or project ID (not the full URL).')
+              parsed = urlsplit(webhook)
+              if parsed.scheme != 'https' or parsed.netloc != 'discord.com' or not re.fullmatch(r'/api(?:/v\d+)?/webhooks/\d+/[A-Za-z0-9_.-]+', parsed.path) or parsed.query or parsed.fragment:
+                  raise ValueError('Set DISCORD_WEBHOOK_URL to the complete Discord webhook URL.')
+              if role and not re.fullmatch(r'\d{17,22}', role):
+                  raise ValueError('DISCORD_ROLE_ID must be a numeric Discord role ID or empty.')
+              url = webhook + '?wait=true'
+              project = request_json('https://api.modrinth.com/v2/project/' + quote(slug, safe=''))
+              versions = request_json('https://api.modrinth.com/v2/project/' + quote(project['id'], safe='') + '/version')
+              if not isinstance(versions, list):
+                  raise RuntimeError('Unexpected Modrinth response; state unchanged.')
+              versions = [v for v in versions if v.get('status', 'listed') == 'listed']
+              if os.environ.get('MODE') == 'test':
+                  if not versions:
+                      raise RuntimeError('No published versions to test with.')
+                  request_json(url, announcement(project, pending(versions, set())[-1], test=True))
+                  print('Test announcement sent. No state was changed.')
+                  return
+              if not STATE.exists():
+                  save_state(project['id'], {v['id'] for v in versions})
+                  print(f'Initialized with {len(versions)} existing versions; no announcements sent.')
+                  return
+              state = json.loads(STATE.read_text(encoding='utf-8'))
+              if state['project_id'] != project['id']:
+                  raise RuntimeError('Project changed. Reset announced-versions.json intentionally before tracking a different project.')
+              seen = set(state['seen'])
+              for version in pending(versions, seen):
+                  request_json(url, announcement(project, version, role))
+                  seen.add(version['id'])
+                  save_state(project['id'], seen)
+                  print('Announced version ID: ' + version['id'])
+                  time.sleep(1)
+              print('Release check complete.')
+
+
+          if __name__ == '__main__':
+              main()
+          PYTHON
