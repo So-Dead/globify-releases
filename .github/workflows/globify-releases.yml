@@ -1,0 +1,96 @@
+name: Globify release announcements
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Check releases or send a test announcement'
+        type: choice
+        options:
+          - check
+          - test
+        default: check
+
+permissions:
+  contents: write
+
+concurrency:
+  group: globify-release-announcements
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Configure state commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Check Modrinth releases
+        env:
+          MODRINTH_PROJECT: ${{ vars.MODRINTH_PROJECT }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ inputs.mode || 'check' }}
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from pathlib import Path
+          from urllib.parse import quote, urlsplit
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError, URLError
+
+          STATE = Path('announced-versions.json')
+          COLORS = {'alpha': 0xE5A33D, 'beta': 0x5865F2, 'release': 0x1BD96A}
+
+
+          def request_json(url, payload=None):
+              headers = {'User-Agent': os.environ['GITHUB_REPOSITORY'] + '/modrinth-discord-notifier/1.0', 'Accept': 'application/json'}
+              if payload is not None:
+                  headers['Content-Type'] = 'application/json'
+              req = Request(url, data=None if payload is None else json.dumps(payload).encode('utf-8'), headers=headers)
+              for attempt in range(3):
+                  try:
+                      with urlopen(req, timeout=30) as response:
+                          raw = response.read()
+                          return json.loads(raw) if raw else None
+                  except HTTPError as exc:
+                      if exc.code == 429 and attempt < 2:
+                          try:
+                              delay = float(exc.headers.get('Retry-After', '5'))
+                          except ValueError:
+                              delay = 5
+                          time.sleep(min(max(delay, 1), 60))
+                          continue
+                      # Do not log request URLs: Discord webhook URLs contain a secret.
+                      raise RuntimeError(f'HTTP request failed (status {exc.code})') from None
+                  except (URLError, TimeoutError):
+                      raise RuntimeError('Network request failed or timed out') from None
+
+
+          def shorten(value, limit):
+              # Count UTF-16 code units conservatively for Discord limits.
+              value = str(value)
+              if len(value.encode('utf-16-le')) // 2 <= limit:
+                  return value
+              return value.encode('utf-16-le')[:(limit - 1) * 2].decode('utf-16-le', errors='ignore') + '…'
+
+
+          def announcement(project, version, role='', test=False):
+              kind = version.get('version_type', 'release')
+              url = 'https://modrinth.com/mod/' + quote(project['id'], safe='') + '/version/' + quote(version['id'], safe='')
+              changelog = version.get('changelog') or 'No changelog provided.'
+              description = shorten(changelog, 3250) + '\n\n[View release and download on Modrinth](' + url + ')'
+              embed = {
